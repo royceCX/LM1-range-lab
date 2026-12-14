@@ -253,6 +253,10 @@ span.tag.mishit{background:rgba(255,176,32,.15);color:var(--amber)}
 
 footer.appfoot{padding:10px 18px 20px;color:var(--dim);font-size:11px;text-align:center;letter-spacing:.04em}
 
+.modal p{margin:0 0 8px;font-size:13px;color:var(--muted);max-width:440px;line-height:1.5}
+.modal p strong{color:var(--text)}
+.modal .row{flex-wrap:wrap}
+
 /* Modal / toast */
 .modal-back{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:80}
 .modal{background:var(--elev-2);border:1px solid var(--line-strong);border-radius:16px;padding:18px;min-width:300px;max-width:92vw}
@@ -925,6 +929,7 @@ nav.tabs{flex-shrink:1}
             </div>
             <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
               <button type="button" class="btn" id="btnSample">Load sample data</button>
+              <button type="button" class="btn" id="btnExportJson2">Export backup (JSON)</button>
               <button type="button" class="btn" id="btnLoadJsonBackup">Import JSON backup</button>
             </div>
             <p class="sub" style="margin-top:12px">Sample data is clearly labelled DEMO and is fictional. Use it to try the visuals if you have not pasted a session yet.</p>
@@ -6989,8 +6994,10 @@ function renderSessionGrid() {
     downloadBlob(lines.join("\n"), (sess.name || "session").replace(/\s+/g, "-") + ".csv", "text/csv");
   }
   function exportAllJson() {
-    const payload = { version: 1, app: "LM1 Range Lab", exportedAt: new Date().toISOString(), sessions: state.sessions };
-    downloadBlob(JSON.stringify(payload, null, 2), "lm1-range-lab-backup.json", "application/json");
+    if (!state.sessions.length) { toast("Nothing to back up yet"); return; }
+    const payload = { app: "LM1 Range Lab", format: "lm1-range-lab-sessions", version: 1, exportedAt: new Date().toISOString(), sessions: state.sessions };
+    downloadBlob(JSON.stringify(payload, null, 2), "lm1-range-lab-backup-" + todayISO() + ".json", "application/json");
+    toast("Backup downloaded — " + state.sessions.length + " session" + (state.sessions.length === 1 ? "" : "s"));
   }
   function downloadBlob(text, name, type) {
     const blob = new Blob([text], { type: type });
@@ -7001,9 +7008,18 @@ function renderSessionGrid() {
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
+  function parseBackup(data) {
+    const list = Array.isArray(data) ? data : (data && Array.isArray(data.sessions) ? data.sessions : null);
+    if (!list) throw new Error("This file is not a Range Lab backup (no sessions found).");
+    const incoming = list
+      .filter((s) => s && typeof s === "object" && Array.isArray(s.shots))
+      .map(normalizeSession)
+      .filter((s) => s.shots.length);
+    if (!incoming.length) throw new Error("No sessions with shots were found in this file.");
+    return incoming;
+  }
   function importBackupObject(data, mode) {
-    if (!data || !Array.isArray(data.sessions)) throw new Error("This file is not a Range Lab backup (missing sessions array).");
-    const incoming = data.sessions.map(normalizeSession);
+    const incoming = parseBackup(data);
     if (mode === "replace") {
       state.sessions = incoming;
     } else {
@@ -7013,9 +7029,44 @@ function renderSessionGrid() {
         else state.sessions.push(s);
       });
     }
-    state.currentId = state.sessions.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)))[0].id;
+    const latest = state.sessions.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
+    state.currentId = latest ? latest.id : null;
     state.selectedClubs = null;
     saveStore();
+    return incoming;
+  }
+  // Confirm step: show what is in the file and let the user merge, replace or cancel.
+  function confirmBackupImport(data, fileName) {
+    return new Promise((resolve) => {
+      let incoming;
+      try { incoming = parseBackup(data); } catch (e) { toast(e.message); resolve(false); return; }
+      const nShots = incoming.reduce((s, x) => s + x.shots.length, 0);
+      const have = state.sessions.length;
+      const box = $("#modalBox"), back = $("#modalBack");
+      box.innerHTML =
+        "<h3>Restore backup</h3>" +
+        "<p><strong>" + incoming.length + " session" + (incoming.length === 1 ? "" : "s") + " · " + nShots + " shots</strong>" +
+        (fileName ? " in " + escapeHtml(fileName) : "") + ".</p>" +
+        "<p><strong>Merge</strong> adds them and updates sessions with the same ID; the rest of what is stored here is kept.</p>" +
+        "<p><strong>Replace</strong> deletes everything stored here" + (have ? " (" + have + " session" + (have === 1 ? "" : "s") + ")" : "") + " and uses only this file.</p>" +
+        '<div class="row"><button type="button" class="btn ghost" data-act="cancel">Cancel</button>' +
+        '<button type="button" class="btn danger" data-act="replace">Replace all</button>' +
+        '<button type="button" class="btn primary" data-act="merge">Merge</button></div>';
+      back.hidden = false;
+      const done = (v) => { back.hidden = true; box.innerHTML = ""; document.removeEventListener("keydown", onKey); back.onclick = null; resolve(v); };
+      const onKey = (e) => { if (e.key === "Escape") done(null); };
+      document.addEventListener("keydown", onKey);
+      back.onclick = (e) => { if (e.target === back) done(null); };
+      box.onclick = (e) => { const b = e.target.closest("[data-act]"); if (b) done(b.getAttribute("data-act") === "cancel" ? null : b.getAttribute("data-act")); };
+      const first = box.querySelector('[data-act="merge"]'); if (first) first.focus();
+    }).then((mode) => {
+      if (!mode) return false;
+      const inc = importBackupObject(data, mode);
+      toast((mode === "replace" ? "Replaced with " : "Merged ") + inc.length + " session" + (inc.length === 1 ? "" : "s"));
+      showView("range");
+      renderAll();
+      return true;
+    });
   }
   function normalizeSession(s) {
     const shots = (s.shots || []).map((sh) => {
@@ -7131,16 +7182,10 @@ function renderSessionGrid() {
     });
     Promise.all(jobs).then((items) => {
       if (jsonFiles.length) {
-        return Promise.all(jsonFiles.map((f) => f.text().then((t) => JSON.parse(t)))).then((objs) => {
-          objs.forEach((o) => importBackupObject(o, "merge"));
-          toast("Imported JSON backup");
-          if (items.length) {
-            pending = { kind: "files", items };
-            renderImportPreview();
-          } else {
-            showView("range");
-            renderAll();
-          }
+        return Promise.all(jsonFiles.map((f) => f.text().then((txt) => ({ name: f.name, data: JSON.parse(txt) })))).then((objs) =>
+          objs.reduce((p, o) => p.then(() => confirmBackupImport(o.data, o.name)), Promise.resolve())
+        ).then(() => {
+          if (items.length) { pending = { kind: "files", items }; renderImportPreview(); }
         });
       }
       pending = { kind: "files", items };
@@ -7232,19 +7277,14 @@ function renderSessionGrid() {
     drop.addEventListener("drop", (e) => handleFiles(e.dataTransfer.files));
     $("#btnSample").onclick = loadSample;
     $("#btnExportJson").onclick = exportAllJson;
+    $("#btnExportJson2").onclick = exportAllJson;
     $("#btnExportAll").onclick = exportAllJson;
     $("#btnImportJson").onclick = () => $("#jsonFile").click();
     $("#btnLoadJsonBackup").onclick = () => $("#jsonFile").click();
     $("#jsonFile").onchange = (e) => {
       const f = e.target.files && e.target.files[0];
       if (!f) return;
-      f.text().then((t) => {
-        const data = JSON.parse(t);
-        importBackupObject(data, "merge");
-        toast("Backup restored");
-        showView("range");
-        renderAll();
-      }).catch((err) => toast("Invalid JSON: " + err.message));
+      f.text().then((txt) => confirmBackupImport(JSON.parse(txt), f.name)).catch((err) => toast("Could not read backup: " + err.message));
       e.target.value = "";
     };
     $("#sessDate").value = todayISO();
